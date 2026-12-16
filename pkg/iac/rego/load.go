@@ -270,6 +270,7 @@ func (s *Scanner) compilePolicies(srcFS fs.FS, paths []string) error {
 		return fmt.Errorf("filter modules: %w", err)
 	}
 	s.compiler = compiler
+	s.preparedQueries.Clear()
 	return nil
 }
 

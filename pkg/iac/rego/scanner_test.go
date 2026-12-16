@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 
@@ -14,9 +15,11 @@ import (
 
 	"github.com/aquasecurity/trivy/internal/testutil"
 	"github.com/aquasecurity/trivy/pkg/iac/rego"
+	"github.com/aquasecurity/trivy/pkg/iac/scan"
 	"github.com/aquasecurity/trivy/pkg/iac/scanners/options"
 	"github.com/aquasecurity/trivy/pkg/iac/severity"
 	"github.com/aquasecurity/trivy/pkg/iac/types"
+	"github.com/aquasecurity/trivy/pkg/log"
 )
 
 func Test_RegoScanning_Deny(t *testing.T) {
@@ -1074,5 +1077,188 @@ deny {
 			require.NoError(t, err)
 			require.Len(t, results, tc.expectedResults, tc.name)
 		})
+	}
+}
+
+const perInputCheck = `# METADATA
+# title: Custom policy
+# description: Custom policy for testing
+# scope: package
+# schemas:
+#   - input: schema["input"]
+# custom:
+#   id: BAR-0001
+#   provider: custom
+#   service: custom
+#   severity: LOW
+#   short_code: custom-policy
+#   recommended_action: Custom policy for testing
+
+package defsec.test
+
+deny[msg] {
+    input.evil
+    msg := sprintf("%s is evil", [input.name])
+}
+`
+
+func perInputCheckInputs(n int) []rego.Input {
+	inputs := make([]rego.Input, n)
+	for i := range inputs {
+		inputs[i] = rego.Input{
+			Path: fmt.Sprintf("/file-%d.json", i),
+			Contents: map[string]any{
+				"name": fmt.Sprintf("file-%d", i),
+				"evil": i%2 == 0,
+			},
+		}
+	}
+	return inputs
+}
+
+func assertPerInputResults(t *testing.T, results scan.Results, n int) {
+	t.Helper()
+	failed := results.GetFailed()
+	passed := results.GetPassed()
+	require.Len(t, failed, (n+1)/2)
+	require.Len(t, passed, n/2)
+
+	for _, res := range failed {
+		filename := res.Metadata().Range().GetFilename()
+		name := strings.TrimSuffix(strings.TrimPrefix(filename, "/"), ".json")
+		assert.Equal(t, name+" is evil", res.Description())
+	}
+}
+
+func Test_RegoScanning_QueryReusedAcrossInputs(t *testing.T) {
+	srcFS := testutil.CreateFS(map[string]string{
+		"policies/test.rego": perInputCheck,
+	})
+
+	scanner := rego.NewScanner(
+		rego.WithPolicyDirs("policies"),
+	)
+	require.NoError(t, scanner.LoadPolicies(srcFS))
+
+	const n = 10
+	inputs := perInputCheckInputs(n)
+
+	// one call with all inputs
+	results, err := scanner.ScanInput(t.Context(), types.SourceJSON, inputs...)
+	require.NoError(t, err)
+	assertPerInputResults(t, results, n)
+
+	// one call per input, as the Helm scanner does
+	var perCall scan.Results
+	for _, input := range inputs {
+		res, err := scanner.ScanInput(t.Context(), types.SourceJSON, input)
+		require.NoError(t, err)
+		perCall = append(perCall, res...)
+	}
+	assertPerInputResults(t, perCall, n)
+}
+
+func Test_RegoScanning_QueryReusedConcurrently(t *testing.T) {
+	// the default deferred logger is not safe for concurrent use
+	log.InitLogger(false, true)
+
+	srcFS := testutil.CreateFS(map[string]string{
+		"policies/test.rego": perInputCheck,
+	})
+
+	scanner := rego.NewScanner(
+		rego.WithPolicyDirs("policies"),
+	)
+	require.NoError(t, scanner.LoadPolicies(srcFS))
+
+	const n = 10
+	inputs := perInputCheckInputs(n)
+
+	results := make([]scan.Results, 8)
+	errs := make([]error, len(results))
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Go(func() {
+			results[i], errs[i] = scanner.ScanInput(t.Context(), types.SourceJSON, inputs...)
+		})
+	}
+	wg.Wait()
+
+	for i := range results {
+		require.NoError(t, errs[i])
+		assertPerInputResults(t, results[i], n)
+	}
+}
+
+func Test_RegoScanning_ReloadedChecksAreUsed(t *testing.T) {
+	scanner := rego.NewScanner(
+		rego.WithPolicyDirs("policies"),
+	)
+
+	input := rego.Input{
+		Path:     "/file.json",
+		Contents: map[string]any{"name": "file", "evil": true},
+	}
+
+	require.NoError(t, scanner.LoadPolicies(testutil.CreateFS(map[string]string{
+		"policies/test.rego": perInputCheck,
+	})))
+	results, err := scanner.ScanInput(t.Context(), types.SourceJSON, input)
+	require.NoError(t, err)
+	require.Len(t, results.GetFailed(), 1)
+
+	// the same query must be prepared again against the new checks
+	require.NoError(t, scanner.LoadPolicies(testutil.CreateFS(map[string]string{
+		"policies/test.rego": strings.ReplaceAll(perInputCheck, "input.evil", "not input.evil"),
+	})))
+	results, err = scanner.ScanInput(t.Context(), types.SourceJSON, input)
+	require.NoError(t, err)
+	assert.Empty(t, results.GetFailed())
+	assert.Len(t, results.GetPassed(), 1)
+}
+
+func BenchmarkScanInput_EmbeddedKubernetesChecks(b *testing.B) {
+	scanner := rego.NewScanner(
+		rego.WithEmbeddedPolicies(true),
+		rego.WithEmbeddedLibraries(true),
+	)
+	require.NoError(b, scanner.LoadPolicies(nil))
+
+	inputs := make([]rego.Input, 20)
+	for i := range inputs {
+		inputs[i] = rego.Input{
+			Path: fmt.Sprintf("deployment-%d.yaml", i),
+			Contents: map[string]any{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata": map[string]any{
+					"name":      fmt.Sprintf("app-%d", i),
+					"namespace": "default",
+				},
+				"spec": map[string]any{
+					"replicas": 2,
+					"template": map[string]any{
+						"spec": map[string]any{
+							"containers": []any{
+								map[string]any{
+									"name":  "app",
+									"image": "nginx:1.27",
+									"ports": []any{map[string]any{"containerPort": 80}},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		// one call per manifest, as the Helm scanner does
+		for _, input := range inputs {
+			_, err := scanner.ScanInput(b.Context(), types.SourceKubernetes, input)
+			require.NoError(b, err)
+		}
 	}
 }

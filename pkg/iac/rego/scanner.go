@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/open-policy-agent/opa/v1/rego"
@@ -54,6 +55,11 @@ type Scanner struct {
 	store          storage.Store
 	runtimeValues  *ast.Term
 	compiler       *ast.Compiler
+
+	// preparedQueries caches prepared queries by query string, so that each query
+	// is compiled once and then evaluated against every input.
+	// It is reset whenever the checks are (re)compiled.
+	preparedQueries sync.Map // map[string]rego.PreparedEvalQuery
 
 	// maxAllowedErrors defines how many Rego compile errors
 	// the scanner can tolerate. If more errors occur, an error is returned.
@@ -126,6 +132,10 @@ func NewScanner(opts ...options.ScannerOption) *Scanner {
 func (s *Scanner) runQuery(ctx context.Context, query string, input ast.Value, disableTracing bool) (rego.ResultSet, []string, error) {
 
 	trace := (s.traceWriter != nil || s.tracePerResult) && !disableTracing
+	if !trace {
+		resultSet, err := s.evalPreparedQuery(ctx, query, input)
+		return resultSet, nil, err
+	}
 
 	regoOptions := []func(*rego.Rego){
 		rego.Query(query),
@@ -159,6 +169,34 @@ func (s *Scanner) runQuery(ctx context.Context, query string, input ast.Value, d
 		}
 	}
 	return resultSet, traces, nil
+}
+
+// evalPreparedQuery evaluates the query against the input, preparing (compiling)
+// the query on first use only instead of once per input.
+func (s *Scanner) evalPreparedQuery(ctx context.Context, query string, input ast.Value) (rego.ResultSet, error) {
+	var pq rego.PreparedEvalQuery
+	if cached, ok := s.preparedQueries.Load(query); ok {
+		pq = cached.(rego.PreparedEvalQuery)
+	} else {
+		prepared, err := rego.New(
+			rego.Query(query),
+			rego.Compiler(s.compiler),
+			rego.Store(s.store),
+			rego.Runtime(s.runtimeValues),
+		).PrepareForEval(ctx)
+		if err != nil {
+			return nil, err
+		}
+		// A concurrent caller may have prepared the same query; both are equivalent.
+		cached, _ := s.preparedQueries.LoadOrStore(query, prepared)
+		pq = cached.(rego.PreparedEvalQuery)
+	}
+
+	var evalOptions []rego.EvalOption
+	if input != nil {
+		evalOptions = append(evalOptions, rego.EvalParsedInput(input))
+	}
+	return pq.Eval(ctx, evalOptions...)
 }
 
 type Input struct {
